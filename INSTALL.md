@@ -185,13 +185,6 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=fms-monitor
 
-# Security hardening (optional but recommended)
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/log/fms-monitor.log
-ReadOnlyPaths=/opt/FileMaker
-
 [Install]
 WantedBy=multi-user.target
 ```
@@ -473,8 +466,6 @@ sudo rm /etc/logrotate.d/fms-monitor
 2. **FileMaker Admin**: Consider creating a dedicated admin account with minimal permissions for monitoring.
 
 3. **Network**: The monitor only makes outbound HTTPS connections to your API. No inbound ports are required.
-
-4. **Systemd Hardening**: The service file includes security options like `NoNewPrivileges`, `ProtectSystem`, and `ProtectHome`.
 
 ---
 

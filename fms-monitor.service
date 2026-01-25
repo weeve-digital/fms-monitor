@@ -1,6 +1,6 @@
 [Unit]
 Description=FileMaker Server Monitor
-Documentation=https://github.com/weeve-digital/fms-monitor
+Documentation=https://github.com/your-repo/fms-monitor
 After=network.target fmshelper.service
 Wants=fmshelper.service
 
@@ -26,13 +26,6 @@ RestartSec=30
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=fms-monitor
-
-# Security hardening
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/log/fms-monitor.log
-ReadOnlyPaths=/opt/FileMaker
 
 [Install]
 WantedBy=multi-user.target
