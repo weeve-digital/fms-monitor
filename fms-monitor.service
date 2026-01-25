@@ -1,6 +1,6 @@
 [Unit]
 Description=FileMaker Server Monitor
-Documentation=https://github.com/your-repo/fms-monitor
+Documentation=https://github.com/weeve-digital/fms-monitor
 After=network.target fmshelper.service
 Wants=fmshelper.service
 
