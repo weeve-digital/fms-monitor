@@ -1,0 +1,38 @@
+[Unit]
+Description=FileMaker Server Monitor
+Documentation=https://github.com/your-repo/fms-monitor
+After=network.target fmshelper.service
+Wants=fmshelper.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+
+# Working directory
+WorkingDirectory=/opt/fms-monitor
+
+# Load environment variables from secure file
+EnvironmentFile=/etc/fms-monitor/.env
+
+# Run the monitor
+ExecStart=/usr/bin/python3 /opt/fms-monitor/fms-monitor.py
+
+# Restart on failure
+Restart=always
+RestartSec=30
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fms-monitor
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/fms-monitor.log
+ReadOnlyPaths=/opt/FileMaker
+
+[Install]
+WantedBy=multi-user.target
