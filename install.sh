@@ -85,6 +85,11 @@ SERVER_ID=fms-server-01
 MONITOR_API_URL=https://your-project.supabase.co/functions/v1/server-metrics
 MONITOR_API_KEY=your-supabase-anon-key
 
+# Log stream to Weeve Billing: from the client's page, Servers > Set up.
+# With these set, MONITOR_API_URL and MONITOR_API_KEY can be removed.
+# LOG_STREAM_URL=https://your-billing-app/api/monitoring/v1/logs
+# LOG_STREAM_KEY=wbmk_...
+
 # FileMaker Server admin credentials
 FMS_ADMIN_USER=admin
 FMS_ADMIN_PASS=your-filemaker-admin-password
@@ -93,6 +98,7 @@ FMS_ADMIN_PASS=your-filemaker-admin-password
 # FMS_LOGS_PATH=/opt/FileMaker/FileMaker Server/Logs
 # METRICS_INTERVAL=300
 # THRESHOLD_CHECK_INTERVAL=30
+# LOG_STREAM_FILES=Event.log,Access.log
 ENVEOF
     chmod 600 "$CONFIG_DIR/.env"
 

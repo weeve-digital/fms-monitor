@@ -13,8 +13,9 @@ import logging
 import argparse
 import threading
 import subprocess
+import uuid
 from dataclasses import dataclass, asdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -135,9 +136,19 @@ def load_environment(env_path: Optional[str] = None) -> Dict[str, str]:
             logging.debug(f"Loaded environment from {path}")
             break
 
+    # The log stream (LogStreamer) and the monitoring API are separate: with a
+    # log stream set up, the monitoring API can be left out.
+    stream_url = os.getenv("LOG_STREAM_URL", "").strip()
+    stream_key = os.getenv("LOG_STREAM_KEY", "").strip()
+    if bool(stream_url) != bool(stream_key):
+        raise EnvironmentError("Set both LOG_STREAM_URL and LOG_STREAM_KEY, or neither")
+    if stream_url and not re.match(r"https://|http://(localhost|127\.0\.0\.1)[:/]", stream_url):
+        raise EnvironmentError("LOG_STREAM_URL must start with https://")
+
     # Required variables
-    required = ["SERVER_ID", "MONITOR_API_URL", "MONITOR_API_KEY",
-                "FMS_ADMIN_USER", "FMS_ADMIN_PASS"]
+    required = ["SERVER_ID", "FMS_ADMIN_USER", "FMS_ADMIN_PASS"]
+    if not stream_url or os.getenv("MONITOR_API_URL"):
+        required += ["MONITOR_API_URL", "MONITOR_API_KEY"]
 
     env = {}
     missing = []
@@ -156,6 +167,13 @@ def load_environment(env_path: Optional[str] = None) -> Dict[str, str]:
     env["FMS_LOGS_PATH"] = os.getenv("FMS_LOGS_PATH", CONFIG["fms_logs_path"])
     env["METRICS_INTERVAL"] = int(os.getenv("METRICS_INTERVAL", CONFIG["metrics_interval"]))
     env["THRESHOLD_CHECK_INTERVAL"] = int(os.getenv("THRESHOLD_CHECK_INTERVAL", CONFIG["threshold_check_interval"]))
+
+    env["LOG_STREAM_URL"] = stream_url
+    env["LOG_STREAM_KEY"] = stream_key
+    env["LOG_STREAM_FILES"] = [
+        name.strip() for name in os.getenv("LOG_STREAM_FILES", "Event.log,Access.log").split(",") if name.strip()
+    ]
+    env["LOG_STREAM_STATE"] = os.getenv("LOG_STREAM_STATE", "/var/lib/fms-monitor/log-stream.json")
 
     return env
 
@@ -363,6 +381,217 @@ class LogFileWatcher:
 
 
 # =============================================================================
+# Log Streamer
+# =============================================================================
+
+class LogStreamer:
+    """
+    Sends every line of the FileMaker logs to Weeve Billing, in batches.
+
+    Its place in each file is saved only once a batch is accepted, so lines
+    written while the network or this service is down are sent afterwards.
+    A line is identified by its file (a new file_id each time the log rolls
+    over) and its position, so a batch sent twice is stored once.
+    """
+
+    MAX_LINES = 500           # the API's limit per batch
+    MAX_BYTES = 256 * 1024    # read at most this much per batch
+    MAX_LINE_CHARS = 4000     # longer lines are cut
+    HEARTBEAT = 300           # with nothing to send, say we're here this often
+    MAX_BACKOFF = 300
+
+    def __init__(self, url: str, key: str, logs_path: str, files: List[str], state_path: str):
+        self.url = url
+        self.key = key
+        self.logs_path = Path(logs_path)
+        self.files = files
+        self.state_path = Path(state_path)
+        self.state: Dict[str, Dict[str, Any]] = {}
+        self.stopping = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+
+    # -- Where we are in each file --
+
+    @staticmethod
+    def _place(inode: Optional[int], offset: int) -> Dict[str, Any]:
+        return {"file_id": str(uuid.uuid4()), "inode": inode, "offset": offset}
+
+    def load_state(self):
+        try:
+            self.state = json.loads(self.state_path.read_text())
+        except FileNotFoundError:
+            self.state = {}
+        except (OSError, ValueError) as e:
+            logging.warning(f"Log stream state unreadable, starting from now: {e}")
+            self.state = {}
+        for name in self.files:
+            if name not in self.state:
+                # First run: from the end of what's there. A log that doesn't
+                # exist yet is read from its start when it appears.
+                try:
+                    st = os.stat(self.logs_path / name)
+                    self.state[name] = self._place(st.st_ino, st.st_size)
+                except FileNotFoundError:
+                    self.state[name] = self._place(None, 0)
+        self._save_state()
+
+    def _save_state(self):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        tmp.write_text(json.dumps(self.state))
+        os.replace(tmp, self.state_path)
+
+    def _start_file(self, name: str, inode: int) -> Dict[str, Any]:
+        """A new run of a log. Saved before anything is sent, so a retry reuses its file_id."""
+        self.state[name] = self._place(inode, 0)
+        self._save_state()
+        return self.state[name]
+
+    def _find_rolled(self, inode: int) -> Optional[Path]:
+        """The file a log was renamed to when it rolled over (Event-old.log)."""
+        with os.scandir(self.logs_path) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False) and entry.stat().st_ino == inode:
+                    return Path(entry.path)
+        return None
+
+    # -- Reading --
+
+    def _read_lines(self, f, offset: int, finished: bool):
+        """Whole lines from offset, as (offset, text), and where they end."""
+        f.seek(offset)
+        chunk = f.read(self.MAX_BYTES)
+        lines = []
+        pos = 0
+        while pos < len(chunk) and len(lines) < self.MAX_LINES:
+            end = chunk.find(b"\n", pos)
+            if end == -1:
+                # Still being written, unless the file is done with or the
+                # line is bigger than a whole read.
+                if not finished and not (pos == 0 and len(chunk) == self.MAX_BYTES):
+                    break
+                if finished and pos > 0 and len(chunk) == self.MAX_BYTES:
+                    break
+                end = len(chunk)
+            text = chunk[pos:end].decode("utf-8", errors="replace").rstrip("\r")
+            if text.strip():
+                lines.append((offset + pos, text[:self.MAX_LINE_CHARS]))
+            pos = min(end + 1, len(chunk))
+        return lines, offset + pos
+
+    def next_batch(self, name: str):
+        """The next lines of a log, and its place once they're sent; None when there's nothing new."""
+        place = self.state[name]
+        try:
+            f = open(self.logs_path / name, "rb")
+        except FileNotFoundError:
+            return None
+        with f:
+            st = os.fstat(f.fileno())
+            if place["inode"] is None:
+                place = {**place, "inode": st.st_ino}
+            elif place["inode"] != st.st_ino:
+                # Rolled over: finish the old file before starting the new one.
+                rolled = self._find_rolled(place["inode"])
+                if rolled:
+                    with open(rolled, "rb") as old:
+                        lines, end = self._read_lines(old, place["offset"], finished=True)
+                    if end > place["offset"]:
+                        return place, lines, {**place, "offset": end}
+                place = self._start_file(name, st.st_ino)
+            elif st.st_size < place["offset"]:
+                place = self._start_file(name, st.st_ino)
+
+            lines, end = self._read_lines(f, place["offset"], finished=False)
+            if end == place["offset"]:
+                return None
+            return place, lines, {**place, "offset": end}
+
+    # -- Sending --
+
+    def post(self, lines: List[Dict[str, Any]]) -> int:
+        """Posts a batch; returns the HTTP status, or 0 when it couldn't be reached."""
+        try:
+            response = requests.post(
+                self.url,
+                json={"lines": lines},
+                headers={"Authorization": f"Bearer {self.key}"},
+                timeout=30,
+                # A redirected POST turns into a GET, which would look like success.
+                allow_redirects=False,
+            )
+        except requests.RequestException as e:
+            logging.warning(f"Log stream: can't reach the API: {e}")
+            return 0
+        if response.status_code != 200:
+            logging.warning(f"Log stream: API said {response.status_code}: {response.text[:200]}")
+        return response.status_code
+
+    def send_next(self, name: str) -> Optional[bool]:
+        """Sends a log's next batch. None: nothing to send. False: try it again later."""
+        batch = self.next_batch(name)
+        if batch is None:
+            return None
+        place, lines, after = batch
+        if lines:
+            read_at = datetime.now(timezone.utc).isoformat()
+            status = self.post([
+                {"file": name, "file_id": place["file_id"], "byte_offset": offset, "read_at": read_at, "text": text}
+                for offset, text in lines
+            ])
+            if status in (400, 413):
+                # It will never be accepted; don't hold up everything after it.
+                logging.error(f"Log stream: skipped {len(lines)} lines of {name} the API refused")
+            elif status != 200:
+                return False
+        self.state[name] = after
+        self._save_state()
+        return True
+
+    def _run(self):
+        backoff = 0
+        last_call = 0.0
+        while not self.stopping.is_set():
+            wait = CONFIG["log_poll_interval"]
+            try:
+                results = []
+                for name in self.files:
+                    result = self.send_next(name)
+                    results.append(result)
+                    if result is False:
+                        break
+                    if result:
+                        last_call = time.monotonic()
+                        # Catching up, stay under the API's 120 calls a minute.
+                        self.stopping.wait(0.6)
+                if False not in results and time.monotonic() - last_call >= self.HEARTBEAT:
+                    results.append(self.post([]) == 200)
+                    last_call = time.monotonic()
+                if False in results:
+                    backoff = min(max(5, backoff * 2), self.MAX_BACKOFF)
+                    wait = backoff
+                else:
+                    backoff = 0
+                    if True in results:
+                        wait = 0.1
+            except Exception as e:
+                logging.error(f"Log stream error: {e}")
+                wait = 30
+            self.stopping.wait(wait)
+
+    def start(self):
+        self.load_state()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        logging.info(f"Log stream started: {', '.join(self.files)}")
+
+    def stop(self):
+        self.stopping.set()
+        if self.thread:
+            self.thread.join(timeout=5)
+
+
+# =============================================================================
 # Server Monitor (Main Orchestrator)
 # =============================================================================
 
@@ -372,8 +601,9 @@ class ServerMonitor:
     def __init__(self, env: Dict[str, str]):
         self.env = env
         self.server_id = env["SERVER_ID"]
-        self.api_url = env["MONITOR_API_URL"]
-        self.api_key = env["MONITOR_API_KEY"]
+        # Empty when only the log stream is set up.
+        self.api_url = env.get("MONITOR_API_URL", "")
+        self.api_key = env.get("MONITOR_API_KEY", "")
 
         self.fms_monitor = FileMakerMonitor(
             CONFIG["fmsadmin_path"],
@@ -388,11 +618,21 @@ class ServerMonitor:
             self._on_log_event
         )
 
+        self.log_streamer = LogStreamer(
+            env["LOG_STREAM_URL"],
+            env["LOG_STREAM_KEY"],
+            env["FMS_LOGS_PATH"],
+            env["LOG_STREAM_FILES"],
+            env["LOG_STREAM_STATE"]
+        ) if env["LOG_STREAM_URL"] else None
+
         self.alert_cooldowns: Dict[str, datetime] = {}
         self.running = False
 
     def _post_to_api(self, endpoint: str, data: Dict) -> bool:
-        """Post data to the monitoring API."""
+        """Post data to the monitoring API, if there is one."""
+        if not self.api_url:
+            return True
         try:
             url = f"{self.api_url.rstrip('/')}/{endpoint}"
             headers = {
@@ -534,7 +774,7 @@ class ServerMonitor:
         print("="*60)
 
         print(f"\nServer ID: {self.server_id}")
-        print(f"API URL: {self.api_url}")
+        print(f"API URL: {self.api_url or 'none'}")
 
         print("\n--- System Metrics ---")
         system = self.collect_system_metrics()
@@ -558,14 +798,27 @@ class ServerMonitor:
         self.check_thresholds(system, fms)
         print("(Check complete - alerts shown above if any)")
 
+        ok = True
+        if self.log_streamer:
+            print("\n--- Log Stream ---")
+            print(f"URL: {self.log_streamer.url}")
+            for name in self.log_streamer.files:
+                found = (self.log_streamer.logs_path / name).exists()
+                print(f"{name}: {'found' if found else 'NOT FOUND'}")
+            ok = self.log_streamer.post([]) == 200
+            print("Key accepted" if ok else "FAILED - see the warning above")
+
         print("\n" + "="*60)
-        return True
+        return ok
 
     def run(self):
         """Main monitoring loop."""
         logging.info(f"Starting FMS Monitor for server: {self.server_id}")
 
-        self.log_watcher.start()
+        if self.api_url:
+            self.log_watcher.start()
+        if self.log_streamer:
+            self.log_streamer.start()
         self.running = True
 
         last_metrics_time = 0
@@ -597,6 +850,8 @@ class ServerMonitor:
         finally:
             self.running = False
             self.log_watcher.stop()
+            if self.log_streamer:
+                self.log_streamer.stop()
 
 
 # =============================================================================
