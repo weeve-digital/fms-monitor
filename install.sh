@@ -29,8 +29,27 @@ fi
 # Install Python dependencies
 echo ""
 echo "Checking Python dependencies..."
-pip3 install --quiet --break-system-packages psutil requests python-dotenv 2>/dev/null || \
-pip3 install --quiet psutil requests python-dotenv
+# The service runs /usr/bin/python3, so that's the one that needs them.
+has_deps() { /usr/bin/python3 -c "import psutil, requests, dotenv" 2>/dev/null; }
+
+# Ubuntu's own packages first: a new server often has no pip.
+if ! has_deps && command -v apt-get >/dev/null; then
+    echo "Installing python3-psutil, python3-requests and python3-dotenv..."
+    # stdin is this script when it's piped to bash, so keep apt off it.
+    # needrestart only lists services: it must never restart FileMaker Server.
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+    apt-get update -qq </dev/null || true
+    apt-get install -y -qq python3-psutil python3-requests python3-dotenv </dev/null || true
+fi
+if ! has_deps && /usr/bin/python3 -m pip --version >/dev/null 2>&1; then
+    /usr/bin/python3 -m pip install --quiet --break-system-packages psutil requests python-dotenv 2>/dev/null || \
+    /usr/bin/python3 -m pip install --quiet psutil requests python-dotenv || true
+fi
+if ! has_deps; then
+    echo "Error: Couldn't install the Python packages psutil, requests and python-dotenv."
+    echo "On Ubuntu, try: sudo add-apt-repository universe && sudo apt install python3-psutil python3-requests python3-dotenv"
+    exit 1
+fi
 
 # Create directories
 mkdir -p "$INSTALL_DIR"
@@ -55,15 +74,15 @@ if [ ! -f "$CONFIG_DIR/.env" ]; then
 # FMS Monitor Configuration
 
 SERVER_ID=fms-server-01
-MONITOR_API_URL=https://your-project.supabase.co/functions/v1/server-metrics
-MONITOR_API_KEY=your-supabase-anon-key
-FMS_ADMIN_USER=admin
-FMS_ADMIN_PASS=your-filemaker-admin-password
 
-# Log stream to Weeve Billing: from the client's page, Servers > Set up.
-# With these set, MONITOR_API_URL and MONITOR_API_KEY can be removed.
-# LOG_STREAM_URL=https://your-billing-app/api/monitoring/v1/logs
-# LOG_STREAM_KEY=wbmk_...
+# From the client's page in Weeve Billing: Servers > Add server > Make a key.
+# Each server needs its own key.
+LOG_STREAM_URL=https://weeve-billing.netlify.app/api/monitoring/v1/logs
+LOG_STREAM_KEY=
+
+# FileMaker Server Admin Console sign-in. Keep the quotes around the password.
+FMS_ADMIN_USER=admin
+FMS_ADMIN_PASS='your-filemaker-admin-password'
 ENVEOF
     chmod 600 "$CONFIG_DIR/.env"
     
@@ -74,6 +93,11 @@ ENVEOF
     echo "========================================"
 else
     echo "Config exists: $CONFIG_DIR/.env"
+    if ! grep -q '^LOG_STREAM_URL=' "$CONFIG_DIR/.env"; then
+        echo "To send logs to Weeve Billing, add these to it, with the server's key:"
+        echo "  LOG_STREAM_URL=https://weeve-billing.netlify.app/api/monitoring/v1/logs"
+        echo "  LOG_STREAM_KEY="
+    fi
 fi
 
 # Reload systemd
@@ -88,6 +112,6 @@ echo "  FMS Monitor $NEW_VERSION installed"
 echo "=================================="
 echo ""
 echo "  sudo nano $CONFIG_DIR/.env        # Edit config"
-echo "  sudo fms-monitor.py --test        # Test"
-echo "  sudo systemctl start fms-monitor  # Start"
+echo "  sudo $INSTALL_DIR/fms-monitor.py --test  # Test"
+echo "  sudo systemctl restart fms-monitor  # Start"
 echo ""

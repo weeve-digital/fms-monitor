@@ -40,8 +40,8 @@ sudo chmod +x /opt/fms-monitor/fms-monitor.py
 # 4. Create environment file (edit with your values)
 sudo tee /etc/fms-monitor/.env << 'EOF'
 SERVER_ID=fms-production-01
-MONITOR_API_URL=https://your-project.supabase.co/functions/v1/server-metrics
-MONITOR_API_KEY=your-supabase-anon-key
+LOG_STREAM_URL=https://weeve-billing.netlify.app/api/monitoring/v1/logs
+LOG_STREAM_KEY=wbmk_...
 FMS_ADMIN_USER=admin
 FMS_ADMIN_PASS=your-filemaker-admin-password
 EOF
@@ -122,9 +122,9 @@ Add the following content (edit values as needed):
 # Server identification - unique name for this server
 SERVER_ID=fms-production-01
 
-# Supabase API configuration
-MONITOR_API_URL=https://your-project.supabase.co/functions/v1/server-metrics
-MONITOR_API_KEY=your-supabase-anon-key
+# Weeve Billing: the client's page, Servers > Add server > Make a key
+LOG_STREAM_URL=https://weeve-billing.netlify.app/api/monitoring/v1/logs
+LOG_STREAM_KEY=wbmk_...
 
 # FileMaker Server admin credentials
 FMS_ADMIN_USER=admin
@@ -214,13 +214,18 @@ sudo systemctl status fms-monitor
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `SERVER_ID` | Yes | `fms-server-01` | Unique identifier for this server |
-| `MONITOR_API_URL` | Yes | - | Your Supabase function endpoint |
-| `MONITOR_API_KEY` | Yes | - | Supabase anon/service key |
+| `LOG_STREAM_URL` | Yes* | - | Weeve Billing's log endpoint |
+| `LOG_STREAM_KEY` | Yes* | - | This server's own key, from Weeve Billing |
+| `LOG_STREAM_FILES` | No | `Event.log,Access.log` | Logs to send |
+| `MONITOR_API_URL` | No* | - | Your own API for metrics and alerts |
+| `MONITOR_API_KEY` | No* | - | Its key |
 | `FMS_ADMIN_USER` | Yes | `admin` | FileMaker Server admin username |
 | `FMS_ADMIN_PASS` | Yes | - | FileMaker Server admin password |
 | `FMS_LOGS_PATH` | No | `/opt/FileMaker/FileMaker Server/Logs` | Path to FMS logs |
 | `METRICS_INTERVAL` | No | `300` | Seconds between full metrics collection |
 | `THRESHOLD_CHECK_INTERVAL` | No | `30` | Seconds between threshold checks |
+
+\* Set the `LOG_STREAM_` pair, the `MONITOR_API_` pair, or both.
 
 ### Default Thresholds
 
