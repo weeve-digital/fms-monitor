@@ -147,7 +147,9 @@ def load_environment(env_path: Optional[str] = None) -> Dict[str, str]:
 
     # Required variables
     required = ["SERVER_ID", "FMS_ADMIN_USER", "FMS_ADMIN_PASS"]
-    if not stream_url or os.getenv("MONITOR_API_URL"):
+    if not stream_url and not os.getenv("MONITOR_API_URL"):
+        required += ["LOG_STREAM_URL", "LOG_STREAM_KEY"]
+    elif os.getenv("MONITOR_API_URL"):
         required += ["MONITOR_API_URL", "MONITOR_API_KEY"]
 
     env = {}

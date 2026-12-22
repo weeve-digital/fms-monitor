@@ -14,10 +14,10 @@ Lightweight monitoring service for FileMaker Server on Ubuntu. Tracks system met
 
 ```bash
 # Install latest version
-curl -sSL https://raw.githubusercontent.com/yourusername/fms-monitor/main/install.sh | sudo bash
+curl -sSL https://raw.githubusercontent.com/weeve-digital/fms-monitor/main/install.sh | sudo bash
 
 # Install specific version
-curl -sSL https://raw.githubusercontent.com/yourusername/fms-monitor/main/install.sh | sudo bash -s v1.0.0
+curl -sSL https://raw.githubusercontent.com/weeve-digital/fms-monitor/main/install.sh | sudo bash -s v1.0.0
 ```
 
 ## Configuration
@@ -26,23 +26,17 @@ Edit `/etc/fms-monitor/.env`:
 
 ```bash
 SERVER_ID=fms-production-01
-MONITOR_API_URL=https://your-project.supabase.co/functions/v1/server-metrics
-MONITOR_API_KEY=your-supabase-anon-key
+LOG_STREAM_URL=https://weeve-billing.netlify.app/api/monitoring/v1/logs
+LOG_STREAM_KEY=wbmk_...
 FMS_ADMIN_USER=admin
 FMS_ADMIN_PASS=your-password
 ```
 
 ### Log stream to Weeve Billing
 
-Sends every line of `Event.log` and `Access.log` to Weeve Billing, where they show on the client's page. Add the server there first (Servers › Add server), make its key, then set:
+Sends every line of `Event.log` and `Access.log` to Weeve Billing, where they show on the client's page. Add the server there first (Servers › Add server), make its key, and put it in `LOG_STREAM_KEY`. Each server needs its own key. Check it with `--test`. To send other logs, set `LOG_STREAM_FILES` (default `Event.log,Access.log`).
 
-```bash
-LOG_STREAM_URL=https://<billing app>/api/monitoring/v1/logs
-LOG_STREAM_KEY=wbmk_...
-# LOG_STREAM_FILES=Event.log,Access.log
-```
-
-`MONITOR_API_URL` and `MONITOR_API_KEY` are then optional: leave them out to send only the logs. Check it with `--test`.
+Metrics and alerts are separate and optional: they're sent only if `MONITOR_API_URL` and `MONITOR_API_KEY` are set, to an API of your own. Weeve Billing doesn't take them.
 
 It starts from the end of the logs the first time. After that it keeps its place in `/var/lib/fms-monitor/log-stream.json`, so lines written while the network or the service is down are sent once it's back. Access.log names the people and devices that connect.
 
