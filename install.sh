@@ -5,7 +5,7 @@
 #   curl -sSL https://raw.githubusercontent.com/OWNER/fms-monitor/main/install.sh | sudo bash -s v1.0.0
 set -e
 
-REPO="${FMS_MONITOR_REPO:-yourusername/fms-monitor}"
+REPO="${FMS_MONITOR_REPO:-weeve-digital/fms-monitor}"
 INSTALL_DIR="/opt/fms-monitor"
 CONFIG_DIR="/etc/fms-monitor"
 VERSION="${1:-latest}"
