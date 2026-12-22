@@ -1,6 +1,6 @@
 [Unit]
 Description=FileMaker Server Monitor
-Documentation=https://github.com/your-repo/fms-monitor
+Documentation=https://github.com/yourusername/fms-monitor
 After=network.target fmshelper.service
 Wants=fmshelper.service
 
@@ -12,7 +12,7 @@ Group=root
 # Working directory
 WorkingDirectory=/opt/fms-monitor
 
-# Load environment variables from secure file
+# Load environment variables (optional - script auto-loads .env)
 EnvironmentFile=/etc/fms-monitor/.env
 
 # Run the monitor

@@ -1,114 +1,60 @@
 #!/usr/bin/env python3
 """
-FileMaker Server Monitor
-========================
-Monitors system resources, FileMaker Server stats, and log files.
-Sends metrics to a Supabase-backed API.
-
-Features:
-- Scheduled metrics collection (every 5 minutes by default)
-- Threshold-based alerts (immediate when breached)
-- FileMaker Server status and client monitoring
-- Real-time log file watching for errors/warnings
-
-Author: Generated for FileMaker Server monitoring
-License: MIT
+FMS Monitor - FileMaker Server Monitoring Service
+Monitors system metrics and FileMaker Server health, posting to a custom API.
 """
 
 import os
 import sys
-import json
 import time
-import socket
-import logging
-import subprocess
-import threading
-import queue
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
-from dataclasses import dataclass, asdict, field
-from typing import Optional, Dict, Any, List
+import json
 import re
+import logging
+import argparse
+import threading
+import subprocess
+from dataclasses import dataclass, asdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional, List, Dict, Any
 
-try:
-    import psutil
-    import requests
-    from dotenv import load_dotenv
-except ImportError as e:
-    print("Missing required packages. Install with:")
-    print("  pip3 install psutil requests python-dotenv")
-    print(f"\nMissing: {e}")
-    sys.exit(1)
-
-
-# =============================================================================
-# Load Environment Variables
-# =============================================================================
-
-def load_environment():
-    """Load environment variables from .env files"""
-    # Check multiple locations in order of priority
-    env_paths = [
-        Path("/etc/fms-monitor/.env"),      # Production location
-        Path.home() / ".fms-monitor.env",   # User home directory
-        Path(".env"),                        # Current directory (for development)
-    ]
-    
-    for env_path in env_paths:
-        if env_path.exists():
-            load_dotenv(env_path)
-            return str(env_path)
-    
-    return None
-
-# Load environment on import
-_env_file = load_environment()
-
+import psutil
+import requests
+from dotenv import load_dotenv
 
 # =============================================================================
 # Configuration
 # =============================================================================
 
 CONFIG = {
-    # Server identification - SET THIS FOR EACH SERVER
-    "server_id": "fms-server-01",
-    
-    # API settings
-    "api_url": "https://your-project.supabase.co/functions/v1/server-metrics",
-    "api_key": "your-supabase-anon-key",
-    
-    # Timing intervals (in seconds)
-    "metrics_interval": 300,           # 5 minutes - full metrics collection
-    "threshold_check_interval": 30,    # 30 seconds - quick threshold checks
-    
-    # Alert thresholds
-    "thresholds": {
-        "disk_percent": 85,            # Alert when disk usage >= 85%
-        "cpu_percent": 90,             # Alert when CPU usage >= 90%
-        "ram_percent": 90,             # Alert when RAM usage >= 90%
-        "fms_errors_per_minute": 5,    # Alert when errors exceed this rate
-    },
-    
-    # FileMaker Server settings
-    "filemaker": {
-        "install_path": "/opt/FileMaker/FileMaker Server",
-        "logs_path": "/opt/FileMaker/FileMaker Server/Logs",
-        "fmsadmin_path": "/opt/FileMaker/FileMaker Server/Database Server/bin/fmsadmin",
-        "admin_user": "admin",
-        "admin_pass": "",              # Set via environment variable FMS_ADMIN_PASS
-    },
-    
-    # Disk mounts to monitor
-    "monitored_disks": ["/", "/opt"],
-    
+    # Intervals (seconds)
+    "metrics_interval": 300,          # 5 minutes - regular metrics posting
+    "threshold_check_interval": 30,   # 30 seconds - threshold checking
+    "alert_cooldown": 300,            # 5 minutes - per-alert-type cooldown
+    "log_poll_interval": 2,           # 2 seconds - log file polling
+
+    # Thresholds
+    "disk_threshold_percent": 85,
+    "cpu_threshold_percent": 90,
+    "memory_threshold_percent": 90,
+
+    # Disk paths to monitor
+    "disk_paths": ["/", "/opt"],
+
+    # FileMaker Server paths
+    "fms_install_path": "/opt/FileMaker/FileMaker Server",
+    "fms_logs_path": "/opt/FileMaker/FileMaker Server/Logs",
+    "fmsadmin_path": "/opt/FileMaker/FileMaker Server/Database Server/bin/fmsadmin",
+
     # Log patterns to watch for
-    "log_patterns": {
-        "error": r"(error|failed|failure|critical|fatal)",
-        "warning": r"(warning|warn|unable|cannot)",
-        "client_disconnect": r"client .* disconnected",
-        "database_closed": r"database .* closed",
-        "backup": r"(backup|schedule)",
-    }
+    "log_patterns": [
+        (r"error", "error"),
+        (r"warning", "warning"),
+        (r"failed", "error"),
+        (r"client .+ disconnected", "info"),
+        (r"database .+ opened", "info"),
+        (r"database .+ closed", "info"),
+    ],
 }
 
 
@@ -118,210 +64,224 @@ CONFIG = {
 
 @dataclass
 class SystemMetrics:
-    """Scheduled system metrics payload"""
-    server_id: str
+    """System-level metrics snapshot."""
     timestamp: str
-    metric_type: str = "scheduled"
-    
-    # Disk metrics
-    disks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    
-    # CPU metrics
-    cpu_percent: float = 0.0
-    cpu_load_avg_1: float = 0.0
-    cpu_load_avg_5: float = 0.0
-    cpu_load_avg_15: float = 0.0
-    cpu_cores: int = 0
-    
-    # RAM metrics
-    ram_percent: float = 0.0
-    ram_used_mb: int = 0
-    ram_total_mb: int = 0
-    ram_available_mb: int = 0
-    
-    # FileMaker metrics
-    fms_status: str = "unknown"
-    fms_connected_clients: int = 0
-    fms_open_databases: List[str] = field(default_factory=list)
-    fms_errors_recent: int = 0
+    server_id: str
+    cpu_percent: float
+    memory_percent: float
+    memory_used_gb: float
+    memory_total_gb: float
+    disk_usage: Dict[str, Dict[str, Any]]
+    load_average: List[float]
+    uptime_seconds: float
+
+
+@dataclass
+class FileMakerMetrics:
+    """FileMaker Server specific metrics."""
+    timestamp: str
+    server_id: str
+    fms_running: bool
+    fms_status: str
+    connected_clients: int
+    open_databases: List[str]
+    fms_errors_recent: int
 
 
 @dataclass
 class AlertEvent:
-    """Threshold alert payload"""
-    server_id: str
+    """Threshold alert event."""
     timestamp: str
-    metric_type: str = "alert"
-    alert_type: str = ""
-    message: str = ""
-    value: Any = None
-    threshold: Any = None
+    server_id: str
+    alert_type: str
+    severity: str
+    message: str
+    value: float
+    threshold: float
 
 
 @dataclass
 class LogEvent:
-    """Log file event payload"""
-    server_id: str
+    """Log file event."""
     timestamp: str
-    metric_type: str = "log"
-    log_file: str = ""
-    log_level: str = ""
-    message: str = ""
-    raw_line: str = ""
+    server_id: str
+    log_file: str
+    severity: str
+    message: str
+    line_number: int
 
 
 # =============================================================================
-# FileMaker Integration
+# Environment Loading
+# =============================================================================
+
+def load_environment(env_path: Optional[str] = None) -> Dict[str, str]:
+    """
+    Load environment variables from .env files.
+    Priority: CLI arg > /etc/fms-monitor/.env > ~/.fms-monitor.env > ./.env
+    """
+    env_paths = [
+        Path("/etc/fms-monitor/.env"),
+        Path.home() / ".fms-monitor.env",
+        Path(".env"),
+    ]
+
+    if env_path:
+        env_paths.insert(0, Path(env_path))
+
+    for path in env_paths:
+        if path.exists():
+            load_dotenv(path)
+            logging.debug(f"Loaded environment from {path}")
+            break
+
+    # Required variables
+    required = ["SERVER_ID", "MONITOR_API_URL", "MONITOR_API_KEY",
+                "FMS_ADMIN_USER", "FMS_ADMIN_PASS"]
+
+    env = {}
+    missing = []
+
+    for var in required:
+        value = os.getenv(var)
+        if value:
+            env[var] = value
+        else:
+            missing.append(var)
+
+    if missing:
+        raise EnvironmentError(f"Missing required environment variables: {', '.join(missing)}")
+
+    # Optional variables with defaults
+    env["FMS_LOGS_PATH"] = os.getenv("FMS_LOGS_PATH", CONFIG["fms_logs_path"])
+    env["METRICS_INTERVAL"] = int(os.getenv("METRICS_INTERVAL", CONFIG["metrics_interval"]))
+    env["THRESHOLD_CHECK_INTERVAL"] = int(os.getenv("THRESHOLD_CHECK_INTERVAL", CONFIG["threshold_check_interval"]))
+
+    return env
+
+
+# =============================================================================
+# FileMaker Server Monitor
 # =============================================================================
 
 class FileMakerMonitor:
-    """Monitors FileMaker Server status and statistics"""
-    
-    def __init__(self, config: dict):
-        self.config = config
-        self.fmsadmin = config.get("fmsadmin_path", "fmsadmin")
-        self.admin_user = config.get("admin_user", "admin")
-        self.admin_pass = config.get("admin_pass", "")
-        self.logs_path = Path(config.get("logs_path", "/opt/FileMaker/FileMaker Server/Logs"))
-        
-    def _run_fmsadmin(self, command: str, args: List[str] = None) -> Optional[str]:
-        """Run an fmsadmin command and return output"""
+    """Monitors FileMaker Server status and metrics."""
+
+    def __init__(self, fmsadmin_path: str, admin_user: str, admin_pass: str, logs_path: str):
+        self.fmsadmin = fmsadmin_path
+        self.admin_user = admin_user
+        self.admin_pass = admin_pass
+        self.logs_path = Path(logs_path)
+
+    def _run_fmsadmin(self, command: List[str], timeout: int = 30) -> Optional[str]:
+        """Run an fmsadmin command and return output."""
         try:
-            cmd = [self.fmsadmin, command]
-            if args:
-                cmd.extend(args)
-            cmd.extend(["-u", self.admin_user, "-p", self.admin_pass, "-y"])
-            
+            full_cmd = [
+                self.fmsadmin, "-u", self.admin_user, "-p", self.admin_pass
+            ] + command
+
             result = subprocess.run(
-                cmd,
+                full_cmd,
                 capture_output=True,
                 text=True,
-                timeout=30
+                timeout=timeout
             )
-            
-            if result.returncode != 0:
-                logging.debug(f"fmsadmin {command} returned: {result.stderr}")
-                
-            return result.stdout
-            
+
+            if result.returncode == 0:
+                return result.stdout
+            else:
+                logging.warning(f"fmsadmin {' '.join(command)} failed: {result.stderr}")
+                return None
+
         except subprocess.TimeoutExpired:
-            logging.error(f"fmsadmin {command} timed out")
-            return None
-        except FileNotFoundError:
-            logging.error(f"fmsadmin not found at {self.fmsadmin}")
+            logging.error(f"fmsadmin {' '.join(command)} timed out")
             return None
         except Exception as e:
-            logging.error(f"fmsadmin {command} failed: {e}")
+            logging.error(f"fmsadmin error: {e}")
             return None
-    
-    def get_server_status(self) -> str:
-        """Check if FileMaker Server is running"""
+
+    def is_running(self) -> bool:
+        """Check if FileMaker Server is running via systemctl."""
         try:
-            # Try systemctl first (modern Ubuntu)
             result = subprocess.run(
                 ["systemctl", "is-active", "fmshelper"],
                 capture_output=True,
                 text=True,
                 timeout=10
             )
-            status = result.stdout.strip()
-            
-            if status == "active":
-                return "active"
-            elif status == "inactive":
-                return "stopped"
-            else:
-                return status
-                
-        except FileNotFoundError:
-            # Fallback: check if process is running
-            try:
-                result = subprocess.run(
-                    ["pgrep", "-f", "fmserver"],
-                    capture_output=True,
-                    timeout=10
-                )
-                return "active" if result.returncode == 0 else "stopped"
-            except:
-                return "unknown"
+            return result.stdout.strip() == "active"
         except Exception as e:
             logging.error(f"Error checking FMS status: {e}")
-            return "unknown"
-    
+            return False
+
+    def get_status(self) -> str:
+        """Get FileMaker Server status string."""
+        output = self._run_fmsadmin(["status"])
+        if output:
+            return output.strip()
+        return "UNKNOWN"
+
     def get_connected_clients(self) -> int:
-        """Get number of connected clients"""
-        output = self._run_fmsadmin("list", ["clients"])
+        """Get number of connected clients."""
+        output = self._run_fmsadmin(["list", "clients"])
         if output:
-            # Count lines that aren't headers or empty
-            lines = [l.strip() for l in output.strip().split('\n') 
-                    if l.strip() and not l.strip().startswith('Client ID')]
-            # Subtract header line if present
-            return max(0, len(lines))
+            # Count non-header lines
+            lines = [l for l in output.strip().split("\n") if l.strip()]
+            # First line is header
+            return max(0, len(lines) - 1)
         return 0
-    
+
     def get_open_databases(self) -> List[str]:
-        """Get list of open/hosted databases"""
-        output = self._run_fmsadmin("list", ["files"])
-        if output:
-            databases = []
-            for line in output.strip().split('\n'):
-                line = line.strip()
-                # Skip empty lines
-                if not line:
-                    continue
-                    
-                # Each line is a full path like:
-                # filelinux:/opt/FileMaker/FileMaker Server/Data/Databases/MyDB.fmp12
-                
-                # Extract just the filename from the path
-                if '/' in line:
-                    filename = line.rsplit('/', 1)[-1]  # Get last part after final /
-                else:
-                    filename = line
-                
-                # Remove .fmp12 extension for cleaner display
-                db_name = filename.replace('.fmp12', '')
-                
-                # Skip if we ended up with empty string
-                if db_name:
-                    databases.append(db_name)
-                    
-            return databases
-        return []
-    
+        """Get list of open database names."""
+        output = self._run_fmsadmin(["list", "files"])
+        if not output:
+            return []
+
+        databases = []
+        for line in output.strip().split("\n"):
+            line = line.strip()
+            if not line or line.startswith("File"):
+                continue
+
+            # Format: filelinux:/opt/FileMaker/FileMaker Server/Data/Databases/path/name.fmp12
+            # Extract just the filename without extension
+            if "/" in line:
+                filename = line.split("/")[-1]
+                if filename.endswith(".fmp12"):
+                    filename = filename[:-6]
+                databases.append(filename)
+
+        return databases
+
     def get_recent_log_errors(self, minutes: int = 5) -> int:
-        """Count errors in Event.log from last N minutes"""
+        """Count errors in Event.log from the last N minutes."""
         event_log = self.logs_path / "Event.log"
         if not event_log.exists():
-            logging.debug(f"Event.log not found at {event_log}")
             return 0
-            
+
+        cutoff = datetime.now() - timedelta(minutes=minutes)
         error_count = 0
-        cutoff_time = datetime.now() - timedelta(minutes=minutes)
-        
+
         try:
-            with open(event_log, 'r', errors='ignore') as f:
-                # Read last 1000 lines (efficient for large logs)
-                lines = f.readlines()[-1000:]
-                
-                for line in lines:
-                    if 'Error' in line or 'error' in line:
-                        # Try to parse timestamp
-                        # FileMaker log format: 2024-01-15 10:30:45.123
-                        match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
-                        if match:
-                            try:
-                                log_time = datetime.strptime(match.group(1), '%Y-%m-%d %H:%M:%S')
-                                if log_time > cutoff_time:
-                                    error_count += 1
-                            except ValueError:
-                                pass
-                                
-        except PermissionError:
-            logging.error(f"Permission denied reading {event_log}")
+            with open(event_log, "r", errors="ignore") as f:
+                for line in f:
+                    # Try to parse timestamp - format varies by FMS version
+                    # Common: "2024-01-15 10:30:45.123 -0500"
+                    match = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+                    if match:
+                        try:
+                            ts = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+                            if ts < cutoff:
+                                continue
+                        except ValueError:
+                            continue
+
+                    if re.search(r"\berror\b", line, re.IGNORECASE):
+                        error_count += 1
+
         except Exception as e:
-            logging.error(f"Error reading Event.log: {e}")
-            
+            logging.warning(f"Error reading Event.log: {e}")
+
         return error_count
 
 
@@ -330,517 +290,348 @@ class FileMakerMonitor:
 # =============================================================================
 
 class LogFileWatcher:
-    """Watches FileMaker log files for new entries in real-time"""
-    
-    def __init__(self, logs_path: Path, patterns: dict, event_queue: queue.Queue, server_id: str):
-        self.logs_path = logs_path
-        self.patterns = {k: re.compile(v, re.IGNORECASE) for k, v in patterns.items()}
-        self.event_queue = event_queue
-        self.server_id = server_id
-        self.file_positions = {}
+    """Watches log files for new entries matching patterns."""
+
+    def __init__(self, logs_path: str, patterns: List[tuple], callback):
+        self.logs_path = Path(logs_path)
+        self.patterns = [(re.compile(p, re.IGNORECASE), sev) for p, sev in patterns]
+        self.callback = callback
+        self.file_positions: Dict[str, int] = {}
         self.running = False
-        self.thread = None
-        
-        # Files to watch
-        self.watch_files = [
-            "Event.log",
-            "Access.log",
-        ]
-    
+        self.thread: Optional[threading.Thread] = None
+
     def start(self):
-        """Start watching log files"""
-        if not self.logs_path.exists():
-            logging.warning(f"Logs path does not exist: {self.logs_path}")
-            return
-            
+        """Start watching log files in background thread."""
         self.running = True
-        
-        # Initialize positions to end of files (don't process existing content)
-        for filename in self.watch_files:
-            filepath = self.logs_path / filename
-            if filepath.exists():
-                try:
-                    self.file_positions[filename] = filepath.stat().st_size
-                except:
-                    self.file_positions[filename] = 0
-        
-        # Start watcher thread
-        self.thread = threading.Thread(target=self._watch_loop, daemon=True, name="LogWatcher")
+        self.thread = threading.Thread(target=self._watch_loop, daemon=True)
         self.thread.start()
-        logging.info(f"Log watcher started for {self.logs_path}")
-    
+        logging.info("Log watcher started")
+
     def stop(self):
-        """Stop watching log files"""
+        """Stop watching."""
         self.running = False
         if self.thread:
             self.thread.join(timeout=5)
-    
+
     def _watch_loop(self):
-        """Main watch loop - runs in background thread"""
+        """Main watch loop."""
+        log_files = ["Event.log", "Access.log"]
+
+        # Initialize positions to end of files
+        for log_name in log_files:
+            log_path = self.logs_path / log_name
+            if log_path.exists():
+                self.file_positions[log_name] = log_path.stat().st_size
+
         while self.running:
-            for filename in self.watch_files:
-                try:
-                    self._check_file(filename)
-                except Exception as e:
-                    logging.error(f"Error checking {filename}: {e}")
-            time.sleep(2)  # Check every 2 seconds
-    
-    def _check_file(self, filename: str):
-        """Check a single file for new content"""
-        filepath = self.logs_path / filename
-        if not filepath.exists():
+            for log_name in log_files:
+                self._check_log(log_name)
+            time.sleep(CONFIG["log_poll_interval"])
+
+    def _check_log(self, log_name: str):
+        """Check a log file for new content."""
+        log_path = self.logs_path / log_name
+        if not log_path.exists():
             return
-            
+
+        current_size = log_path.stat().st_size
+        last_pos = self.file_positions.get(log_name, 0)
+
+        # Handle log rotation
+        if current_size < last_pos:
+            last_pos = 0
+
+        if current_size <= last_pos:
+            return
+
         try:
-            current_size = filepath.stat().st_size
-        except:
-            return
-            
-        last_position = self.file_positions.get(filename, 0)
-        
-        if current_size > last_position:
-            # File has grown - read new content
-            try:
-                with open(filepath, 'r', errors='ignore') as f:
-                    f.seek(last_position)
-                    new_lines = f.readlines()
-                    
-                    for line in new_lines:
-                        self._process_line(filename, line.strip())
-                    
-                    self.file_positions[filename] = f.tell()
-            except PermissionError:
-                logging.debug(f"Permission denied reading {filename}")
-            except Exception as e:
-                logging.error(f"Error reading {filename}: {e}")
-                
-        elif current_size < last_position:
-            # File was rotated/truncated - reset position
-            self.file_positions[filename] = 0
-    
-    def _process_line(self, filename: str, line: str):
-        """Process a log line and generate events if patterns match"""
-        if not line:
-            return
-            
-        for level, pattern in self.patterns.items():
-            if pattern.search(line):
-                event = LogEvent(
-                    server_id=self.server_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    log_file=filename,
-                    log_level=level,
-                    message=line[:500],  # Truncate long messages
-                    raw_line=line[:1000]
-                )
-                self.event_queue.put(event)
-                break  # Only match first pattern
+            with open(log_path, "r", errors="ignore") as f:
+                f.seek(last_pos)
+                line_number = sum(1 for _ in open(log_path, "r", errors="ignore"))
+
+                for line in f:
+                    line_number += 1
+                    for pattern, severity in self.patterns:
+                        if pattern.search(line):
+                            self.callback(log_name, severity, line.strip(), line_number)
+                            break
+
+                self.file_positions[log_name] = f.tell()
+
+        except Exception as e:
+            logging.warning(f"Error reading {log_name}: {e}")
 
 
 # =============================================================================
-# Main Monitor Service
+# Server Monitor (Main Orchestrator)
 # =============================================================================
 
 class ServerMonitor:
-    """Main monitoring service that coordinates all monitoring activities"""
-    
-    def __init__(self, config: dict):
-        self.config = config
-        self.server_id = config["server_id"]
-        self.event_queue = queue.Queue()
-        self.running = False
-        
-        # Initialize FileMaker monitor
-        self.fms = FileMakerMonitor(config.get("filemaker", {}))
-        
-        # Initialize log watcher
-        logs_path = Path(config.get("filemaker", {}).get("logs_path", ""))
+    """Main monitoring orchestrator."""
+
+    def __init__(self, env: Dict[str, str]):
+        self.env = env
+        self.server_id = env["SERVER_ID"]
+        self.api_url = env["MONITOR_API_URL"]
+        self.api_key = env["MONITOR_API_KEY"]
+
+        self.fms_monitor = FileMakerMonitor(
+            CONFIG["fmsadmin_path"],
+            env["FMS_ADMIN_USER"],
+            env["FMS_ADMIN_PASS"],
+            env["FMS_LOGS_PATH"]
+        )
+
         self.log_watcher = LogFileWatcher(
-            logs_path,
-            config.get("log_patterns", {}),
-            self.event_queue,
-            self.server_id
+            env["FMS_LOGS_PATH"],
+            CONFIG["log_patterns"],
+            self._on_log_event
         )
-        
-        # Track last threshold alert times to avoid spam
-        self.last_alerts = {}
-        self.alert_cooldown = 300  # 5 minutes between same alerts
-        
-    def collect_metrics(self) -> SystemMetrics:
-        """Collect all system and FileMaker metrics"""
-        
-        # Disk usage for monitored mounts
-        disks = {}
-        for mount in self.config.get("monitored_disks", ["/"]):
-            try:
-                usage = psutil.disk_usage(mount)
-                disks[mount] = {
-                    "percent": usage.percent,
-                    "used_gb": round(usage.used / (1024**3), 2),
-                    "total_gb": round(usage.total / (1024**3), 2),
-                    "free_gb": round(usage.free / (1024**3), 2),
-                }
-            except (FileNotFoundError, PermissionError):
-                logging.debug(f"Cannot access disk mount: {mount}")
-        
-        # CPU metrics
-        cpu_percent = psutil.cpu_percent(interval=1)
-        load_avg = psutil.getloadavg()
-        
-        # Memory metrics
-        mem = psutil.virtual_memory()
-        
-        # FileMaker stats
-        fms_status = self.fms.get_server_status()
-        fms_clients = 0
-        fms_databases = []
-        fms_errors = 0
-        
-        if fms_status == "active":
-            fms_clients = self.fms.get_connected_clients()
-            fms_databases = self.fms.get_open_databases()
-            fms_errors = self.fms.get_recent_log_errors(5)
-        
-        return SystemMetrics(
-            server_id=self.server_id,
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            disks=disks,
-            cpu_percent=cpu_percent,
-            cpu_load_avg_1=load_avg[0],
-            cpu_load_avg_5=load_avg[1],
-            cpu_load_avg_15=load_avg[2],
-            cpu_cores=psutil.cpu_count(),
-            ram_percent=mem.percent,
-            ram_used_mb=round(mem.used / (1024**2)),
-            ram_total_mb=round(mem.total / (1024**2)),
-            ram_available_mb=round(mem.available / (1024**2)),
-            fms_status=fms_status,
-            fms_connected_clients=fms_clients,
-            fms_open_databases=fms_databases,
-            fms_errors_recent=fms_errors,
-        )
-    
-    def check_thresholds(self) -> List[AlertEvent]:
-        """Quick threshold check - runs more frequently than full metrics"""
-        alerts = []
-        thresholds = self.config.get("thresholds", {})
-        now = time.time()
-        
-        # Disk thresholds
-        for mount in self.config.get("monitored_disks", ["/"]):
-            try:
-                usage = psutil.disk_usage(mount)
-                threshold = thresholds.get("disk_percent", 85)
-                
-                if usage.percent >= threshold:
-                    alert_key = f"disk_{mount}"
-                    if self._should_alert(alert_key, now):
-                        alerts.append(AlertEvent(
-                            server_id=self.server_id,
-                            timestamp=datetime.now(timezone.utc).isoformat(),
-                            alert_type="disk_high",
-                            message=f"Disk usage on {mount} is {usage.percent}% (threshold: {threshold}%)",
-                            value=usage.percent,
-                            threshold=threshold
-                        ))
-            except:
-                pass
-        
-        # CPU threshold (use load average for quick check)
-        load = psutil.getloadavg()[0]
-        cores = psutil.cpu_count() or 1
-        cpu_percent = (load / cores) * 100
-        cpu_threshold = thresholds.get("cpu_percent", 90)
-        
-        if cpu_percent >= cpu_threshold:
-            if self._should_alert("cpu", now):
-                alerts.append(AlertEvent(
-                    server_id=self.server_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    alert_type="cpu_high",
-                    message=f"CPU load is high: {cpu_percent:.1f}% (threshold: {cpu_threshold}%)",
-                    value=round(cpu_percent, 1),
-                    threshold=cpu_threshold
-                ))
-        
-        # RAM threshold
-        mem = psutil.virtual_memory()
-        ram_threshold = thresholds.get("ram_percent", 90)
-        
-        if mem.percent >= ram_threshold:
-            if self._should_alert("ram", now):
-                alerts.append(AlertEvent(
-                    server_id=self.server_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    alert_type="ram_high",
-                    message=f"RAM usage is {mem.percent}% (threshold: {ram_threshold}%)",
-                    value=mem.percent,
-                    threshold=ram_threshold
-                ))
-        
-        return alerts
-    
-    def _should_alert(self, key: str, now: float) -> bool:
-        """Check if we should send this alert (implements cooldown)"""
-        last_alert = self.last_alerts.get(key, 0)
-        if now - last_alert >= self.alert_cooldown:
-            self.last_alerts[key] = now
-            return True
-        return False
-    
-    def send_to_api(self, data: Any) -> bool:
-        """Send data to the Supabase API"""
+
+        self.alert_cooldowns: Dict[str, datetime] = {}
+        self.running = False
+
+    def _post_to_api(self, endpoint: str, data: Dict) -> bool:
+        """Post data to the monitoring API."""
         try:
-            # Convert dataclass to dict if needed
-            if hasattr(data, '__dataclass_fields__'):
-                payload = asdict(data)
-            else:
-                payload = data
-            
-            response = requests.post(
-                self.config["api_url"],
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {self.config['api_key']}",
-                    "Content-Type": "application/json",
-                    "apikey": self.config['api_key'],  # Supabase also accepts this header
-                },
-                timeout=30
-            )
-            
+            url = f"{self.api_url.rstrip('/')}/{endpoint}"
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json"
+            }
+
+            response = requests.post(url, json=data, headers=headers, timeout=30)
+
             if response.status_code in (200, 201):
-                logging.debug(f"Successfully sent {payload.get('metric_type', 'data')} to API")
+                logging.debug(f"Posted to {endpoint}: {response.status_code}")
                 return True
             else:
-                logging.error(f"API error: {response.status_code} - {response.text[:200]}")
+                logging.warning(f"API error {endpoint}: {response.status_code} - {response.text}")
                 return False
-                
-        except requests.exceptions.Timeout:
-            logging.error("API request timed out")
-            return False
-        except requests.exceptions.ConnectionError:
-            logging.error("Could not connect to API")
-            return False
-        except requests.exceptions.RequestException as e:
-            logging.error(f"Failed to send to API: {e}")
-            return False
-    
-    def run(self):
-        """Main run loop"""
-        self.running = True
-        logging.info(f"Server monitor starting for '{self.server_id}'...")
-        logging.info(f"API endpoint: {self.config['api_url']}")
-        
-        # Start log watcher
-        self.log_watcher.start()
-        
-        last_metrics_time = 0
-        last_threshold_time = 0
-        
-        metrics_interval = self.config.get("metrics_interval", 300)
-        threshold_interval = self.config.get("threshold_check_interval", 30)
-        
-        logging.info(f"Metrics interval: {metrics_interval}s, Threshold check interval: {threshold_interval}s")
-        
-        # Collect and send initial metrics immediately
-        logging.info("Collecting initial metrics...")
-        try:
-            metrics = self.collect_metrics()
-            if self.send_to_api(metrics):
-                logging.info("Initial metrics sent successfully")
-            last_metrics_time = time.time()
+
         except Exception as e:
-            logging.error(f"Failed to collect initial metrics: {e}")
-        
-        while self.running:
+            logging.error(f"API request failed: {e}")
+            return False
+
+    def collect_system_metrics(self) -> SystemMetrics:
+        """Collect current system metrics."""
+        # Disk usage for configured paths
+        disk_usage = {}
+        for path in CONFIG["disk_paths"]:
             try:
-                now = time.time()
-                
-                # Scheduled metrics collection
-                if now - last_metrics_time >= metrics_interval:
-                    logging.info("Collecting scheduled metrics...")
-                    metrics = self.collect_metrics()
-                    self.send_to_api(metrics)
-                    last_metrics_time = now
-                
-                # Threshold checks (more frequent)
-                if now - last_threshold_time >= threshold_interval:
-                    alerts = self.check_thresholds()
-                    for alert in alerts:
-                        logging.warning(f"Threshold alert: {alert.message}")
-                        self.send_to_api(alert)
-                    last_threshold_time = now
-                
-                # Process log events from queue
-                events_processed = 0
-                while not self.event_queue.empty() and events_processed < 100:
-                    try:
-                        event = self.event_queue.get_nowait()
-                        logging.info(f"Log event: [{event.log_level}] in {event.log_file}")
-                        self.send_to_api(event)
-                        events_processed += 1
-                    except queue.Empty:
-                        break
-                
-                time.sleep(1)
-                
-            except KeyboardInterrupt:
-                raise
+                usage = psutil.disk_usage(path)
+                disk_usage[path] = {
+                    "total_gb": round(usage.total / (1024**3), 2),
+                    "used_gb": round(usage.used / (1024**3), 2),
+                    "free_gb": round(usage.free / (1024**3), 2),
+                    "percent": usage.percent
+                }
             except Exception as e:
-                logging.error(f"Error in main loop: {e}")
-                time.sleep(5)  # Back off on errors
-    
-    def stop(self):
-        """Stop the monitor service"""
-        logging.info("Stopping server monitor...")
-        self.running = False
-        self.log_watcher.stop()
+                logging.warning(f"Could not get disk usage for {path}: {e}")
+
+        # Memory
+        mem = psutil.virtual_memory()
+
+        # Uptime
+        uptime = time.time() - psutil.boot_time()
+
+        return SystemMetrics(
+            timestamp=datetime.utcnow().isoformat() + "Z",
+            server_id=self.server_id,
+            cpu_percent=psutil.cpu_percent(interval=1),
+            memory_percent=mem.percent,
+            memory_used_gb=round(mem.used / (1024**3), 2),
+            memory_total_gb=round(mem.total / (1024**3), 2),
+            disk_usage=disk_usage,
+            load_average=list(psutil.getloadavg()),
+            uptime_seconds=uptime
+        )
+
+    def collect_fms_metrics(self) -> FileMakerMetrics:
+        """Collect FileMaker Server metrics."""
+        return FileMakerMetrics(
+            timestamp=datetime.utcnow().isoformat() + "Z",
+            server_id=self.server_id,
+            fms_running=self.fms_monitor.is_running(),
+            fms_status=self.fms_monitor.get_status(),
+            connected_clients=self.fms_monitor.get_connected_clients(),
+            open_databases=self.fms_monitor.get_open_databases(),
+            fms_errors_recent=self.fms_monitor.get_recent_log_errors()
+        )
+
+    def check_thresholds(self, system: SystemMetrics, fms: FileMakerMetrics):
+        """Check metrics against thresholds and send alerts."""
+        now = datetime.now()
+
+        # CPU threshold
+        if system.cpu_percent >= CONFIG["cpu_threshold_percent"]:
+            self._send_alert("cpu_high", "warning",
+                f"CPU usage at {system.cpu_percent}%",
+                system.cpu_percent, CONFIG["cpu_threshold_percent"])
+
+        # Memory threshold
+        if system.memory_percent >= CONFIG["memory_threshold_percent"]:
+            self._send_alert("memory_high", "warning",
+                f"Memory usage at {system.memory_percent}%",
+                system.memory_percent, CONFIG["memory_threshold_percent"])
+
+        # Disk thresholds
+        for path, usage in system.disk_usage.items():
+            if usage["percent"] >= CONFIG["disk_threshold_percent"]:
+                self._send_alert(f"disk_high_{path}", "warning",
+                    f"Disk usage on {path} at {usage['percent']}%",
+                    usage["percent"], CONFIG["disk_threshold_percent"])
+
+        # FMS not running
+        if not fms.fms_running:
+            self._send_alert("fms_down", "critical",
+                "FileMaker Server is not running",
+                0, 1)
+
+    def _send_alert(self, alert_type: str, severity: str, message: str,
+                    value: float, threshold: float):
+        """Send an alert, respecting cooldown."""
+        now = datetime.now()
+        cooldown_key = f"{alert_type}_{severity}"
+
+        if cooldown_key in self.alert_cooldowns:
+            if now < self.alert_cooldowns[cooldown_key]:
+                return  # Still in cooldown
+
+        alert = AlertEvent(
+            timestamp=datetime.utcnow().isoformat() + "Z",
+            server_id=self.server_id,
+            alert_type=alert_type,
+            severity=severity,
+            message=message,
+            value=value,
+            threshold=threshold
+        )
+
+        logging.warning(f"ALERT [{severity}]: {message}")
+
+        if self._post_to_api("alerts", asdict(alert)):
+            self.alert_cooldowns[cooldown_key] = now + timedelta(seconds=CONFIG["alert_cooldown"])
+
+    def _on_log_event(self, log_file: str, severity: str, message: str, line_number: int):
+        """Callback for log watcher events."""
+        event = LogEvent(
+            timestamp=datetime.utcnow().isoformat() + "Z",
+            server_id=self.server_id,
+            log_file=log_file,
+            severity=severity,
+            message=message[:500],  # Truncate long messages
+            line_number=line_number
+        )
+
+        logging.info(f"Log event [{severity}] in {log_file}: {message[:100]}")
+        self._post_to_api("logs", asdict(event))
+
+    def run_test(self) -> bool:
+        """Run a test collection and display results."""
+        print("\n" + "="*60)
+        print("FMS Monitor - Test Mode")
+        print("="*60)
+
+        print(f"\nServer ID: {self.server_id}")
+        print(f"API URL: {self.api_url}")
+
+        print("\n--- System Metrics ---")
+        system = self.collect_system_metrics()
+        print(f"CPU: {system.cpu_percent}%")
+        print(f"Memory: {system.memory_percent}% ({system.memory_used_gb}/{system.memory_total_gb} GB)")
+        print(f"Load Average: {system.load_average}")
+        for path, usage in system.disk_usage.items():
+            print(f"Disk {path}: {usage['percent']}% ({usage['used_gb']}/{usage['total_gb']} GB)")
+
+        print("\n--- FileMaker Server ---")
+        fms = self.collect_fms_metrics()
+        print(f"Running: {fms.fms_running}")
+        print(f"Status: {fms.fms_status[:100] if fms.fms_status else 'N/A'}")
+        print(f"Connected Clients: {fms.connected_clients}")
+        print(f"Open Databases ({len(fms.open_databases)}): {', '.join(fms.open_databases[:10])}")
+        if len(fms.open_databases) > 10:
+            print(f"  ... and {len(fms.open_databases) - 10} more")
+        print(f"Recent Errors: {fms.fms_errors_recent}")
+
+        print("\n--- Threshold Check ---")
+        self.check_thresholds(system, fms)
+        print("(Check complete - alerts shown above if any)")
+
+        print("\n" + "="*60)
+        return True
+
+    def run(self):
+        """Main monitoring loop."""
+        logging.info(f"Starting FMS Monitor for server: {self.server_id}")
+
+        self.log_watcher.start()
+        self.running = True
+
+        last_metrics_time = 0
+
+        try:
+            while self.running:
+                now = time.time()
+
+                # Collect metrics
+                system = self.collect_system_metrics()
+                fms = self.collect_fms_metrics()
+
+                # Check thresholds (every threshold interval)
+                self.check_thresholds(system, fms)
+
+                # Post metrics (every metrics interval)
+                if now - last_metrics_time >= self.env["METRICS_INTERVAL"]:
+                    self._post_to_api("metrics", {
+                        "system": asdict(system),
+                        "filemaker": asdict(fms)
+                    })
+                    last_metrics_time = now
+
+                # Sleep until next check
+                time.sleep(self.env["THRESHOLD_CHECK_INTERVAL"])
+
+        except KeyboardInterrupt:
+            logging.info("Shutting down...")
+        finally:
+            self.running = False
+            self.log_watcher.stop()
 
 
 # =============================================================================
-# Entry Point
+# Main Entry Point
 # =============================================================================
-
-def load_config() -> dict:
-    """Load configuration from defaults and environment variables"""
-    config = CONFIG.copy()
-    
-    # Override with environment variables if present
-    if os.environ.get("SERVER_ID"):
-        config["server_id"] = os.environ["SERVER_ID"]
-        
-    if os.environ.get("MONITOR_API_URL"):
-        config["api_url"] = os.environ["MONITOR_API_URL"]
-        
-    if os.environ.get("MONITOR_API_KEY"):
-        config["api_key"] = os.environ["MONITOR_API_KEY"]
-        
-    if os.environ.get("FMS_ADMIN_USER"):
-        config["filemaker"]["admin_user"] = os.environ["FMS_ADMIN_USER"]
-        
-    if os.environ.get("FMS_ADMIN_PASS"):
-        config["filemaker"]["admin_pass"] = os.environ["FMS_ADMIN_PASS"]
-        
-    if os.environ.get("FMS_LOGS_PATH"):
-        config["filemaker"]["logs_path"] = os.environ["FMS_LOGS_PATH"]
-        
-    if os.environ.get("METRICS_INTERVAL"):
-        try:
-            config["metrics_interval"] = int(os.environ["METRICS_INTERVAL"])
-        except ValueError:
-            pass
-            
-    if os.environ.get("THRESHOLD_CHECK_INTERVAL"):
-        try:
-            config["threshold_check_interval"] = int(os.environ["THRESHOLD_CHECK_INTERVAL"])
-        except ValueError:
-            pass
-    
-    return config
-
-
-def setup_logging(debug: bool = False):
-    """Configure logging"""
-    level = logging.DEBUG if debug else logging.INFO
-    
-    # Create formatter
-    formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-    )
-    
-    # Console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    
-    # File handler
-    log_file = Path('/var/log/fms-monitor.log')
-    try:
-        file_handler = logging.FileHandler(log_file)
-        file_handler.setFormatter(formatter)
-    except PermissionError:
-        # Fall back to user directory if /var/log not writable
-        log_file = Path.home() / 'fms-monitor.log'
-        file_handler = logging.FileHandler(log_file)
-        file_handler.setFormatter(formatter)
-    
-    # Configure root logger
-    root_logger = logging.getLogger()
-    root_logger.setLevel(level)
-    root_logger.addHandler(console_handler)
-    root_logger.addHandler(file_handler)
-    
-    logging.info(f"Logging to {log_file}")
-
 
 def main():
-    """Main entry point"""
-    import argparse
-    
-    parser = argparse.ArgumentParser(description='FileMaker Server Monitor')
-    parser.add_argument('--debug', action='store_true', help='Enable debug logging')
-    parser.add_argument('--test', action='store_true', help='Run single metrics collection and exit')
-    parser.add_argument('--env', type=str, help='Path to .env file (optional)')
+    parser = argparse.ArgumentParser(description="FileMaker Server Monitor")
+    parser.add_argument("--test", action="store_true", help="Run test and exit")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    parser.add_argument("--env", type=str, help="Path to .env file")
+
     args = parser.parse_args()
-    
-    # Load additional env file if specified
-    if args.env:
-        env_path = Path(args.env)
-        if env_path.exists():
-            load_dotenv(env_path, override=True)
-            print(f"Loaded environment from: {env_path}")
-        else:
-            print(f"Warning: Specified env file not found: {env_path}")
-    
+
     # Setup logging
-    setup_logging(debug=args.debug)
-    
-    # Log which env file was loaded
-    if _env_file:
-        logging.info(f"Loaded environment from: {_env_file}")
-    else:
-        logging.warning("No .env file found, using environment variables only")
-    
-    # Load configuration
-    config = load_config()
-    
-    # Validate required config
-    if config["api_key"] == "your-supabase-anon-key" or not config["api_key"]:
-        logging.error("API key not configured. Set MONITOR_API_KEY environment variable.")
-        sys.exit(1)
-        
-    if config["api_url"] == "https://your-project.supabase.co/functions/v1/server-metrics":
-        logging.warning("API URL appears to be default. Set MONITOR_API_URL environment variable.")
-    
-    # Create monitor
-    monitor = ServerMonitor(config)
-    
-    if args.test:
-        # Test mode - collect and display metrics once
-        logging.info("Running in test mode...")
-        metrics = monitor.collect_metrics()
-        print("\n" + "="*60)
-        print("COLLECTED METRICS")
-        print("="*60)
-        for key, value in asdict(metrics).items():
-            print(f"  {key}: {value}")
-        print("="*60)
-        
-        # Test API connection
-        print("\nTesting API connection...")
-        if monitor.send_to_api(metrics):
-            print("✓ Successfully sent metrics to API")
-        else:
-            print("✗ Failed to send metrics to API")
-        return
-    
-    # Run the monitor
+    log_level = logging.DEBUG if args.debug else logging.INFO
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
     try:
+        env = load_environment(args.env)
+    except EnvironmentError as e:
+        logging.error(str(e))
+        sys.exit(1)
+
+    monitor = ServerMonitor(env)
+
+    if args.test:
+        success = monitor.run_test()
+        sys.exit(0 if success else 1)
+    else:
         monitor.run()
-    except KeyboardInterrupt:
-        logging.info("Received shutdown signal")
-        monitor.stop()
-        sys.exit(0)
 
 
 if __name__ == "__main__":
