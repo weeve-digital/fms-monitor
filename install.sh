@@ -29,8 +29,27 @@ fi
 # Install Python dependencies
 echo ""
 echo "Checking Python dependencies..."
-pip3 install --quiet --break-system-packages psutil requests python-dotenv 2>/dev/null || \
-pip3 install --quiet psutil requests python-dotenv
+# The service runs /usr/bin/python3, so that's the one that needs them.
+has_deps() { /usr/bin/python3 -c "import psutil, requests, dotenv" 2>/dev/null; }
+
+# Ubuntu's own packages first: a new server often has no pip.
+if ! has_deps && command -v apt-get >/dev/null; then
+    echo "Installing python3-psutil, python3-requests and python3-dotenv..."
+    # stdin is this script when it's piped to bash, so keep apt off it.
+    # needrestart only lists services: it must never restart FileMaker Server.
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+    apt-get update -qq </dev/null || true
+    apt-get install -y -qq python3-psutil python3-requests python3-dotenv </dev/null || true
+fi
+if ! has_deps && /usr/bin/python3 -m pip --version >/dev/null 2>&1; then
+    /usr/bin/python3 -m pip install --quiet --break-system-packages psutil requests python-dotenv 2>/dev/null || \
+    /usr/bin/python3 -m pip install --quiet psutil requests python-dotenv || true
+fi
+if ! has_deps; then
+    echo "Error: Couldn't install the Python packages psutil, requests and python-dotenv."
+    echo "On Ubuntu, try: sudo add-apt-repository universe && sudo apt install python3-psutil python3-requests python3-dotenv"
+    exit 1
+fi
 
 # Create directories
 mkdir -p "$INSTALL_DIR"
