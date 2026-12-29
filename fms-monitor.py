@@ -705,7 +705,7 @@ class ServerMonitor:
             fms_errors_recent=self.fms_monitor.get_recent_log_errors()
         )
 
-    def check_thresholds(self, system: SystemMetrics, fms: FileMakerMetrics):
+    def check_thresholds(self, system: SystemMetrics, fms_running: bool):
         """Check metrics against thresholds and send alerts."""
         now = datetime.now()
 
@@ -729,7 +729,7 @@ class ServerMonitor:
                     usage["percent"], CONFIG["disk_threshold_percent"])
 
         # FMS not running
-        if not fms.fms_running:
+        if not fms_running:
             self._send_alert("fms_down", "critical",
                 "FileMaker Server is not running",
                 0, 1)
@@ -801,7 +801,7 @@ class ServerMonitor:
         print(f"Recent Errors: {fms.fms_errors_recent}")
 
         print("\n--- Threshold Check ---")
-        self.check_thresholds(system, fms)
+        self.check_thresholds(system, fms.fms_running)
         print("(Check complete - alerts shown above if any)")
 
         ok = True
@@ -830,18 +830,24 @@ class ServerMonitor:
         last_metrics_time = 0
 
         try:
+            # Metrics and alerts only go to the monitoring API.
+            while self.running and not self.api_url:
+                time.sleep(self.env["THRESHOLD_CHECK_INTERVAL"])
+
             while self.running:
                 now = time.time()
 
                 # Collect metrics
                 system = self.collect_system_metrics()
-                fms = self.collect_fms_metrics()
 
                 # Check thresholds (every threshold interval)
-                self.check_thresholds(system, fms)
+                self.check_thresholds(system, self.fms_monitor.is_running())
 
                 # Post metrics (every metrics interval)
                 if now - last_metrics_time >= self.env["METRICS_INTERVAL"]:
+                    # Each fmsadmin call signs in, which FileMaker logs, so
+                    # it's done only when there are metrics to send.
+                    fms = self.collect_fms_metrics()
                     self._post_to_api("metrics", {
                         "system": asdict(system),
                         "filemaker": asdict(fms)

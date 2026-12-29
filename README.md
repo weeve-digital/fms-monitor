@@ -48,7 +48,7 @@ Sends every line of these logs to Weeve Billing, where they show on the client's
 
 A log the server doesn't have is skipped until it appears. After updating from 1.1, the added logs are sent from the time of the update; what's already in them isn't.
 
-Metrics and alerts are separate and optional: they're sent only if `MONITOR_API_URL` and `MONITOR_API_KEY` are set, to an API of your own. Weeve Billing doesn't take them.
+Metrics and alerts are separate and optional: they're sent only if `MONITOR_API_URL` and `MONITOR_API_KEY` are set, to an API of your own. Weeve Billing doesn't take them. Without them, the service never signs in to FileMaker Server except for `--test`, so it adds nothing to the logs it sends.
 
 It starts from the end of the logs the first time. After that it keeps its place in `/var/lib/fms-monitor/log-stream.json`, so lines written while the network or the service is down are sent once it's back. Access.log and the API and WebDirect logs name the people and devices that connect.
 
