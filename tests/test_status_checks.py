@@ -42,7 +42,16 @@ class StatusChecksTest(unittest.TestCase):
     def test_signs_in_only_when_sending_metrics(self):
         fmsadmin, posts = self.run_for(20, MONITOR_API_URL="https://x", MONITOR_API_KEY="k")
         self.assertEqual(posts, 2)
-        self.assertEqual(fmsadmin, 6)
+        self.assertEqual(fmsadmin, 4)
+
+    def test_failure_says_why_whichever_output_it_is_on(self):
+        monitor = fms_monitor.FileMakerMonitor("fmsadmin", "admin", "secret", "/tmp")
+        for out, err in (("Error: 10502\n", ""), ("", "Error: 10502\n")):
+            result = mock.Mock(returncode=1, stdout=out, stderr=err)
+            with mock.patch.object(fms_monitor.subprocess, "run", return_value=result), self.assertLogs(level="WARNING") as logs:
+                self.assertIsNone(monitor._run_fmsadmin(["list", "files"]))
+            self.assertIn("fmsadmin list files failed (1): Error: 10502", logs.output[0])
+            self.assertNotIn("secret", logs.output[0])
 
 
 if __name__ == "__main__":

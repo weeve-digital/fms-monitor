@@ -87,7 +87,6 @@ class FileMakerMetrics:
     timestamp: str
     server_id: str
     fms_running: bool
-    fms_status: str
     connected_clients: int
     open_databases: List[str]
     fms_errors_recent: int
@@ -214,7 +213,9 @@ class FileMakerMonitor:
             if result.returncode == 0:
                 return result.stdout
             else:
-                logging.warning(f"fmsadmin {' '.join(command)} failed: {result.stderr}")
+                # fmsadmin may explain itself on either output.
+                reason = " ".join(f"{result.stderr} {result.stdout}".split())
+                logging.warning(f"fmsadmin {' '.join(command)} failed ({result.returncode}): {reason or 'no message'}")
                 return None
 
         except subprocess.TimeoutExpired:
@@ -237,13 +238,6 @@ class FileMakerMonitor:
         except Exception as e:
             logging.error(f"Error checking FMS status: {e}")
             return False
-
-    def get_status(self) -> str:
-        """Get FileMaker Server status string."""
-        output = self._run_fmsadmin(["status"])
-        if output:
-            return output.strip()
-        return "UNKNOWN"
 
     def get_connected_clients(self) -> int:
         """Get number of connected clients."""
@@ -699,7 +693,6 @@ class ServerMonitor:
             timestamp=datetime.utcnow().isoformat() + "Z",
             server_id=self.server_id,
             fms_running=self.fms_monitor.is_running(),
-            fms_status=self.fms_monitor.get_status(),
             connected_clients=self.fms_monitor.get_connected_clients(),
             open_databases=self.fms_monitor.get_open_databases(),
             fms_errors_recent=self.fms_monitor.get_recent_log_errors()
@@ -793,7 +786,6 @@ class ServerMonitor:
         print("\n--- FileMaker Server ---")
         fms = self.collect_fms_metrics()
         print(f"Running: {fms.fms_running}")
-        print(f"Status: {fms.fms_status[:100] if fms.fms_status else 'N/A'}")
         print(f"Connected Clients: {fms.connected_clients}")
         print(f"Open Databases ({len(fms.open_databases)}): {', '.join(fms.open_databases[:10])}")
         if len(fms.open_databases) > 10:

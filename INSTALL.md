@@ -496,7 +496,6 @@ sudo rm /etc/logrotate.d/fms-monitor
   "ram_used_mb": 5456,
   "ram_total_mb": 8000,
   "ram_available_mb": 2544,
-  "fms_status": "active",
   "fms_connected_clients": 12,
   "fms_open_databases": ["MainDB", "ReportingDB", "Archive"],
   "fms_errors_recent": 0
