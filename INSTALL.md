@@ -216,7 +216,7 @@ sudo systemctl status fms-monitor
 | `SERVER_ID` | Yes | `fms-server-01` | Unique identifier for this server |
 | `LOG_STREAM_URL` | Yes* | - | Weeve Billing's log endpoint |
 | `LOG_STREAM_KEY` | Yes* | - | This server's own key, from Weeve Billing |
-| `LOG_STREAM_FILES` | No | `Event.log,Access.log` | Logs to send |
+| `LOG_STREAM_FILES` | No | `Event.log,Access.log,scriptEvent.log,FMSEScriptErrors.log,fmdapi.log,fmodata.log,wpe0.log` | Logs to send, separated by commas |
 | `MONITOR_API_URL` | No* | - | Your own API for metrics and alerts |
 | `MONITOR_API_KEY` | No* | - | Its key |
 | `FMS_ADMIN_USER` | Yes | `admin` | FileMaker Server admin username |

@@ -47,6 +47,10 @@ CONFIG = {
     "fms_logs_path": "/opt/FileMaker/FileMaker Server/Logs",
     "fmsadmin_path": "/opt/FileMaker/FileMaker Server/Database Server/bin/fmsadmin",
 
+    # Logs sent to Weeve Billing, unless LOG_STREAM_FILES says otherwise. One
+    # that isn't there is picked up if it appears.
+    "log_stream_files": "Event.log,Access.log,scriptEvent.log,FMSEScriptErrors.log,fmdapi.log,fmodata.log,wpe0.log",
+
     # Log patterns to watch for
     "log_patterns": [
         (r"error", "error"),
@@ -173,7 +177,7 @@ def load_environment(env_path: Optional[str] = None) -> Dict[str, str]:
     env["LOG_STREAM_URL"] = stream_url
     env["LOG_STREAM_KEY"] = stream_key
     env["LOG_STREAM_FILES"] = [
-        name.strip() for name in os.getenv("LOG_STREAM_FILES", "Event.log,Access.log").split(",") if name.strip()
+        name.strip() for name in (os.getenv("LOG_STREAM_FILES") or CONFIG["log_stream_files"]).split(",") if name.strip()
     ]
     env["LOG_STREAM_STATE"] = os.getenv("LOG_STREAM_STATE", "/var/lib/fms-monitor/log-stream.json")
 
@@ -806,7 +810,7 @@ class ServerMonitor:
             print(f"URL: {self.log_streamer.url}")
             for name in self.log_streamer.files:
                 found = (self.log_streamer.logs_path / name).exists()
-                print(f"{name}: {'found' if found else 'NOT FOUND'}")
+                print(f"{name}: {'found' if found else 'not there yet'}")
             ok = self.log_streamer.post([]) == 200
             print("Key accepted" if ok else "FAILED - see the warning above")
 

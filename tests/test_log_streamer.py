@@ -138,6 +138,21 @@ class LogStreamerTest(unittest.TestCase):
         self.drain(s)
         self.assertEqual(self.texts(), expected)
 
+    def test_logs_added_by_an_update_start_at_their_end(self):
+        self.write("a\n")
+        self.streamer()
+        self.write("b\n")
+        (self.dir / "fmdapi.log").write_text("old\n")
+        s = self.streamer()
+        s.files = ["Event.log", "fmdapi.log", "wpe0.log"]
+        s.load_state()
+        with open(self.dir / "fmdapi.log", "a") as f:
+            f.write("new\n")
+        for name in s.files:
+            while s.send_next(name):
+                pass
+        self.assertEqual([(line["file"], line["text"]) for line in self.sent], [("Event.log", "b"), ("fmdapi.log", "new")])
+
     def test_enormous_line_and_bad_bytes(self):
         self.write("")
         s = self.streamer()
