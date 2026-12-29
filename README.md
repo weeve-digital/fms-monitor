@@ -34,11 +34,23 @@ FMS_ADMIN_PASS=your-password
 
 ### Log stream to Weeve Billing
 
-Sends every line of `Event.log` and `Access.log` to Weeve Billing, where they show on the client's page. Add the server there first (Servers › Add server), make its key, and put it in `LOG_STREAM_KEY`. Each server needs its own key. Check it with `--test`. To send other logs, set `LOG_STREAM_FILES` (default `Event.log,Access.log`).
+Sends every line of these logs to Weeve Billing, where they show on the client's page. Add the server there first (Servers › Add server), make its key, and put it in `LOG_STREAM_KEY`. Each server needs its own key. Check it with `--test`. To send a different set, list them in `LOG_STREAM_FILES`.
+
+| Log | Holds |
+|-----|-------|
+| `Event.log` | Server events, schedules |
+| `Access.log` | Clients connecting and opening files |
+| `scriptEvent.log` | Errors in scripts run on the server |
+| `FMSEScriptErrors.log` | Errors from scripts that use Set Error Logging |
+| `fmdapi.log` | Data API calls |
+| `fmodata.log` | OData calls |
+| `wpe0.log` | WebDirect |
+
+A log the server doesn't have is skipped until it appears. After updating from 1.1, the added logs are sent from the time of the update; what's already in them isn't.
 
 Metrics and alerts are separate and optional: they're sent only if `MONITOR_API_URL` and `MONITOR_API_KEY` are set, to an API of your own. Weeve Billing doesn't take them.
 
-It starts from the end of the logs the first time. After that it keeps its place in `/var/lib/fms-monitor/log-stream.json`, so lines written while the network or the service is down are sent once it's back. Access.log names the people and devices that connect.
+It starts from the end of the logs the first time. After that it keeps its place in `/var/lib/fms-monitor/log-stream.json`, so lines written while the network or the service is down are sent once it's back. Access.log and the API and WebDirect logs name the people and devices that connect.
 
 ## Usage
 
